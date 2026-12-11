@@ -4,18 +4,23 @@ package gen
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // Default extension sets (from common backup/installation-file hunting).
 var (
 	BackupExts = []string{
 		"back", "backup", "bak", "bck", "bkup", "bckp", "bk", "backupdb", "old",
-		"swp", "tmp", "backup1", "bak2", "bak3", "bdb", "~", "log", "save", "sav",
+		"swp", "tmp", "backup1", "bak2", "bak3", "bdb", "log", "save", "sav",
 		"orig", "copy", "sh", "bash", "new",
 	}
 	CompressExts = []string{
@@ -28,6 +33,7 @@ var (
 		"$file_name.$ext", "$file_name~", "$full_path.$ext", ".$file_name",
 		".$domain_name.$ext", ".$file_name.$ext", "$full_path~",
 		"$path/.$file_name.$ext", "$word.$ext", "$path/$word.$ext", "$path/$word",
+		"$file_base.$ext", "$path/$file_base.$ext",
 	}
 	DefaultDatePatterns = []string{
 		"$domain_name.%y.$ext", "$domain_name.%y-%m-%d.$ext",
@@ -77,11 +83,13 @@ func Default() Config {
 
 // target holds the components extracted from one URL.
 type target struct {
-	fullDomain string   // sub.example.com
+	fullDomain string   // sub.example.co.uk
 	domainName string   // example
-	tld        string   // com
+	tld        string   // co.uk (the public suffix)
 	subdomains []string // api, v1, api-v1, admin, api-v1.admin ...
 	fileName   string   // index.php
+	fileBase   string   // index
+	fileExt    string   // php
 	dir        string   // /a/b
 	fullPath   string   // /a/b/index.php (no leading slash in output use)
 }
@@ -117,42 +125,99 @@ func Generate(rawURL string, cfg Config) []string {
 }
 
 // expand substitutes every variable in pattern, taking the cartesian product
-// over the distinct variables it uses.
+// over the distinct variables it uses. Each combination is built in one pass
+// from the pattern's literal and variable segments, so a substituted value
+// that happens to contain "$num" or "%d" is never expanded again. When a
+// pattern uses both %m and %d, impossible dates (02-30, 04-31, 02-29 outside
+// leap years) are skipped.
 func expand(pattern string, t target, cfg Config) []string {
-	vars := reVar.FindAllString(pattern, -1)
-	if len(vars) == 0 {
+	locs := reVar.FindAllStringIndex(pattern, -1)
+	if len(locs) == 0 {
 		return []string{pattern}
 	}
-	// Distinct variables, each mapped to its value list.
-	valuesFor := map[string][]string{}
-	var distinct []string
-	for _, v := range vars {
-		if _, seen := valuesFor[v]; seen {
-			continue
+	type segment struct{ lit, v string }
+	var segs []segment
+	last := 0
+	for _, l := range locs {
+		if l[0] > last {
+			segs = append(segs, segment{lit: pattern[last:l[0]]})
 		}
-		vals := variableValues(v, t, cfg)
-		valuesFor[v] = vals
-		distinct = append(distinct, v)
+		segs = append(segs, segment{v: pattern[l[0]:l[1]]})
+		last = l[1]
 	}
-	// If any used variable has no values, the pattern can't be satisfied.
-	for _, v := range distinct {
-		if len(valuesFor[v]) == 0 {
-			return nil
-		}
+	if last < len(pattern) {
+		segs = append(segs, segment{lit: pattern[last:]})
 	}
 
-	results := []string{pattern}
-	for _, v := range distinct {
-		vals := valuesFor[v]
-		next := make([]string, 0, len(results)*len(vals))
-		for _, r := range results {
-			for _, val := range vals {
-				next = append(next, strings.ReplaceAll(r, v, val))
-			}
+	// Distinct variables, each mapped to its value list.
+	valuesFor := map[string][]string{}
+	pos := map[string]int{}
+	var distinct []string
+	for _, sg := range segs {
+		if sg.v == "" {
+			continue
 		}
-		results = next
+		if _, seen := valuesFor[sg.v]; seen {
+			continue
+		}
+		vals := variableValues(sg.v, t, cfg)
+		if len(vals) == 0 {
+			return nil // a component this URL doesn't have
+		}
+		valuesFor[sg.v] = vals
+		pos[sg.v] = len(distinct)
+		distinct = append(distinct, sg.v)
 	}
-	return results
+	_, hasM := pos["%m"]
+	_, hasD := pos["%d"]
+	_, hasY := pos["%y"]
+	checkDate := hasM && hasD
+
+	idx := make([]int, len(distinct))
+	var out []string
+	var b strings.Builder
+	for {
+		ok := true
+		if checkDate {
+			year := 2024 // any leap year: without %y, 02-29 can exist
+			if hasY {
+				year, _ = strconv.Atoi(valuesFor["%y"][idx[pos["%y"]]])
+			}
+			month, _ := strconv.Atoi(valuesFor["%m"][idx[pos["%m"]]])
+			day, _ := strconv.Atoi(valuesFor["%d"][idx[pos["%d"]]])
+			ok = day <= daysIn(year, month)
+		}
+		if ok {
+			b.Reset()
+			for _, sg := range segs {
+				if sg.v == "" {
+					b.WriteString(sg.lit)
+				} else {
+					b.WriteString(valuesFor[sg.v][idx[pos[sg.v]]])
+				}
+			}
+			out = append(out, b.String())
+		}
+		// next combination (odometer over the distinct variables)
+		i := len(idx) - 1
+		for ; i >= 0; i-- {
+			idx[i]++
+			if idx[i] < len(valuesFor[distinct[i]]) {
+				break
+			}
+			idx[i] = 0
+		}
+		if i < 0 {
+			return out
+		}
+	}
+}
+
+func daysIn(year, month int) int {
+	if month < 1 || month > 12 {
+		return 31
+	}
+	return time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC).Day()
 }
 
 func variableValues(v string, t target, cfg Config) []string {
@@ -173,6 +238,10 @@ func variableValues(v string, t target, cfg Config) []string {
 		return t.subdomains
 	case "$file_name":
 		return nonEmpty(t.fileName)
+	case "$file_base":
+		return nonEmpty(t.fileBase)
+	case "$file_ext":
+		return nonEmpty(t.fileExt)
 	case "$path":
 		return nonEmpty(strings.TrimPrefix(t.dir, "/"))
 	case "$full_path":
@@ -193,32 +262,47 @@ func variableValues(v string, t target, cfg Config) []string {
 }
 
 func parseTarget(rawURL string) (target, bool) {
-	raw := strings.TrimSpace(rawURL)
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	u, ok := parseURL(rawURL)
+	if !ok {
 		return target{}, false
 	}
-	host := u.Hostname()
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	t := target{fullDomain: host}
 
-	labels := strings.Split(host, ".")
-	if len(labels) >= 2 {
-		t.tld = labels[len(labels)-1]
-		t.domainName = labels[len(labels)-2]
-		subLabels := labels[:len(labels)-2]
-		t.subdomains = subdomainCombos(subLabels)
-	} else {
-		t.domainName = host
+	switch {
+	case net.ParseIP(host) != nil:
+		// An IP has no domain name, TLD or subdomains; only $full_domain.
+	case !strings.Contains(host, "."):
+		t.domainName = host // localhost, intranet names
+	default:
+		// The registrable domain decides what the "domain name" is:
+		// admin.example.co.uk -> example (TLD co.uk), not co (TLD uk).
+		labels := strings.Split(host, ".")
+		suffixLen := 1
+		if etld1, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil {
+			suffixLen = strings.Count(etld1, ".") // labels in the public suffix
+		}
+		if suffixLen >= len(labels) {
+			suffixLen = len(labels) - 1
+		}
+		t.tld = strings.Join(labels[len(labels)-suffixLen:], ".")
+		t.domainName = labels[len(labels)-suffixLen-1]
+		t.subdomains = subdomainCombos(labels[:len(labels)-suffixLen-1])
 	}
 
 	cleanPath := u.EscapedPath()
-	if cleanPath != "" && !strings.HasSuffix(cleanPath, "/") {
+	trailingSlash := strings.HasSuffix(cleanPath, "/")
+	if cleanPath != "" {
+		cleanPath = path.Clean(cleanPath) // /a/../b -> /b
+	}
+	if cleanPath != "" && cleanPath != "/" && !trailingSlash {
 		t.fileName = path.Base(cleanPath)
 		t.dir = path.Dir(cleanPath)
 		t.fullPath = cleanPath
+		if ext := path.Ext(t.fileName); ext != "" && ext != t.fileName {
+			t.fileBase = strings.TrimSuffix(t.fileName, ext)
+			t.fileExt = ext[1:]
+		}
 	} else {
 		t.dir = strings.TrimRight(cleanPath, "/")
 	}
@@ -228,8 +312,50 @@ func parseTarget(rawURL string) (target, bool) {
 	return t, true
 }
 
+// parseURL parses a target, adding https:// when the scheme is missing.
+func parseURL(rawURL string) (*url.URL, bool) {
+	raw := strings.TrimSpace(rawURL)
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + strings.TrimPrefix(raw, "//")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return nil, false
+	}
+	return u, true
+}
+
+// PathKey identifies the part of a URL that Generate uses (origin and
+// cleaned path; not the query or fragment), so repeated inputs can be skipped.
+func PathKey(rawURL string) (string, bool) {
+	u, ok := parseURL(rawURL)
+	if !ok {
+		return "", false
+	}
+	p := u.EscapedPath()
+	if p != "" {
+		trailing := strings.HasSuffix(p, "/")
+		p = path.Clean(p)
+		if trailing && p != "/" {
+			p += "/"
+		}
+	}
+	return strings.ToLower(u.Scheme+"://"+strings.TrimSuffix(u.Host, ".")) + p, true
+}
+
+// Origin returns scheme://host[:port] of a target, lowercased, for turning
+// generated paths into full URLs.
+func Origin(rawURL string) (string, bool) {
+	u, ok := parseURL(rawURL)
+	if !ok {
+		return "", false
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.TrimSuffix(strings.ToLower(u.Host), "."), true
+}
+
 // subdomainCombos turns [api-v1, admin] into api, v1, api-v1, admin,
-// api-v1.admin and so on: each label, its hyphen parts, and cumulative joins.
+// api-v1.admin and so on: each label, its hyphen and underscore parts, and
+// cumulative joins.
 func subdomainCombos(labels []string) []string {
 	if len(labels) == 0 {
 		return nil
@@ -247,7 +373,7 @@ func subdomainCombos(labels []string) []string {
 	}
 	for _, l := range labels {
 		add(l)
-		for _, part := range strings.Split(l, "-") {
+		for _, part := range strings.FieldsFunc(l, func(r rune) bool { return r == '-' || r == '_' }) {
 			add(part)
 		}
 	}

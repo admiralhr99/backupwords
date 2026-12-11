@@ -145,3 +145,145 @@ func TestDefaultConfigRuns(t *testing.T) {
 		t.Errorf("expected common candidates missing (sample of %d)", len(got))
 	}
 }
+
+func TestPublicSuffixAndIPs(t *testing.T) {
+	cases := []struct {
+		in                string
+		domain, tld, full string
+		subs              []string
+	}{
+		{"https://api-v1.admin.example.co.uk/x.php", "example", "co.uk", "api-v1.admin.example.co.uk", []string{"api", "v1", "admin", "api-v1.admin"}},
+		{"shop.example.com.au", "example", "com.au", "shop.example.com.au", []string{"shop"}},
+		{"HTTPS://WWW.Example.COM./", "example", "com", "www.example.com", []string{"www"}},
+		{"https://myapp.github.io/", "myapp", "github.io", "myapp.github.io", nil},
+		{"http://10.0.0.5:8080/admin/", "", "", "10.0.0.5", nil},
+		{"http://[::1]:8443/", "", "", "::1", nil},
+		{"http://localhost:3000/", "localhost", "", "localhost", nil},
+	}
+	for _, c := range cases {
+		tgt, ok := parseTarget(c.in)
+		if !ok {
+			t.Fatalf("%s: parse failed", c.in)
+		}
+		if tgt.domainName != c.domain || tgt.tld != c.tld || tgt.fullDomain != c.full {
+			t.Errorf("%s: domain=%q tld=%q full=%q", c.in, tgt.domainName, tgt.tld, tgt.fullDomain)
+		}
+		for _, s := range c.subs {
+			if !contains(tgt.subdomains, s) {
+				t.Errorf("%s: subdomain %q missing from %v", c.in, s, tgt.subdomains)
+			}
+		}
+		if c.subs == nil && len(tgt.subdomains) != 0 {
+			t.Errorf("%s: unexpected subdomains %v", c.in, tgt.subdomains)
+		}
+	}
+	// IP targets: nothing like "0.zip" or "10.bak" from a bogus label split.
+	got := Generate("http://10.0.0.5/", Default())
+	if contains(got, "0.zip") || contains(got, "10.bak") || !contains(got, "10.0.0.5.zip") {
+		t.Errorf("IP target words wrong: %v", got[:5])
+	}
+}
+
+func TestNoTildeExtension(t *testing.T) {
+	got := Generate("https://example.com/index.php", Default())
+	if contains(got, "index.php.~") || !contains(got, "index.php~") {
+		t.Error("want index.php~ but not index.php.~")
+	}
+}
+
+func TestFileBaseAndExt(t *testing.T) {
+	got := Generate("https://example.com/app/config.php", Default())
+	for _, w := range []string{"config.bak", "config.zip", "app/config.old", "config.php.bak"} {
+		if !contains(got, w) {
+			t.Errorf("missing %q", w)
+		}
+	}
+	cfg := Default()
+	cfg.Patterns = []string{"$file_base-old.$file_ext"}
+	if got := Generate("https://example.com/a/main.js", cfg); len(got) != 1 || got[0] != "main-old.js" {
+		t.Errorf("got %v", got)
+	}
+	// .htaccess has no base name; it must not produce ".bak" alone
+	cfg.Patterns = []string{"$file_base.$ext"}
+	if got := Generate("https://example.com/.htaccess", cfg); len(got) != 0 {
+		t.Errorf("dotfile produced %v", got)
+	}
+}
+
+func TestSinglePassExpansion(t *testing.T) {
+	cfg := Default()
+	cfg.Patterns = []string{"$word.$num"}
+	cfg.Words = []string{"a$num", "b%d"}
+	cfg.Ranges.Num = [2]int{1, 2}
+	got := Generate("https://example.com/", cfg)
+	want := []string{"a$num.1", "a$num.2", "b%d.1", "b%d.2"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("got %v, want %v (values must not be expanded again)", got, want)
+	}
+}
+
+func TestImpossibleDatesSkipped(t *testing.T) {
+	cfg := Default()
+	cfg.Patterns = nil
+	cfg.DatePatterns = []string{"%y-%m-%d"}
+	cfg.Ranges = Ranges{Years: [2]int{2023, 2024}, Months: [2]int{1, 12}, Days: [2]int{1, 31}, DateMode: true}
+	got := Generate("https://example.com/", cfg)
+	for _, bad := range []string{"2023-02-29", "2024-02-30", "2023-04-31", "2024-06-31"} {
+		if contains(got, bad) {
+			t.Errorf("impossible date %s generated", bad)
+		}
+	}
+	for _, ok := range []string{"2024-02-29", "2023-01-31", "2023-12-31"} {
+		if !contains(got, ok) {
+			t.Errorf("valid date %s missing", ok)
+		}
+	}
+	if len(got) != 365+366 {
+		t.Errorf("got %d dates, want %d", len(got), 365+366)
+	}
+	// Without %y, 02-29 is possible.
+	cfg.DatePatterns = []string{"%m-%d"}
+	if got := Generate("https://example.com/", cfg); !contains(got, "02-29") || contains(got, "02-30") || len(got) != 366 {
+		t.Errorf("month-day only: %d dates", len(got))
+	}
+}
+
+func TestDotSegmentsCleaned(t *testing.T) {
+	got := Generate("https://example.com/a/b/../c/./x.php", Default())
+	for _, w := range got {
+		if strings.Contains(w, "..") || strings.Contains(w, "/./") {
+			t.Fatalf("dot segment in %q", w)
+		}
+	}
+	if !contains(got, "a/c/x.php.bak") {
+		t.Error("cleaned path missing")
+	}
+}
+
+func TestOrigin(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://Example.COM/a/b.php?x=1": "https://example.com",
+		"example.com/x":                   "https://example.com",
+		"http://10.0.0.5:8080/admin":      "http://10.0.0.5:8080",
+		"//cdn.example.com/a.js":          "https://cdn.example.com",
+	} {
+		if got, ok := Origin(in); !ok || got != want {
+			t.Errorf("Origin(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestPathKey(t *testing.T) {
+	same := []string{"https://Example.com/a/x.php?id=1", "example.com/a/x.php?id=2#f", "https://example.com/a/b/../x.php"}
+	k0, _ := PathKey(same[0])
+	for _, u := range same[1:] {
+		if k, _ := PathKey(u); k != k0 {
+			t.Errorf("PathKey(%q) = %q, want %q", u, k, k0)
+		}
+	}
+	for _, u := range []string{"https://example.com/a/x.php/", "http://example.com/a/x.php", "https://example.com:8443/a/x.php"} {
+		if k, _ := PathKey(u); k == k0 {
+			t.Errorf("PathKey(%q) should differ from %q", u, k0)
+		}
+	}
+}
