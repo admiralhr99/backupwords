@@ -287,3 +287,45 @@ func TestPathKey(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyPathBeforeSlashMeansRoot(t *testing.T) {
+	cfg := Config{
+		Patterns:     []string{"$path/$word", "$path/$word.$ext", "$path.$ext", "x/$path/y"},
+		DatePatterns: []string{"$path/%y-%m-%d.$ext"},
+		Words:        []string{"backup"},
+		CompressExts: []string{"zip"},
+		Ranges:       Ranges{Years: [2]int{2024, 2024}, Months: [2]int{1, 1}, Days: [2]int{1, 1}, DateMode: true},
+	}
+	for _, u := range []string{"https://t.com/", "https://t.com", "https://t.com/index.php"} {
+		got := Generate(u, cfg)
+		want := []string{"2024-01-01.zip", "backup", "backup.zip", "x/y"}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%s: got %v, want %v", u, got, want)
+		}
+	}
+	// With a directory, $path is that directory and nothing goes to the root.
+	got := Generate("https://t.com/app/", cfg)
+	want := []string{"app.zip", "app/2024-01-01.zip", "app/backup", "app/backup.zip", "x/app/y"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("/app/: got %v, want %v", got, want)
+	}
+}
+
+func TestPathMustBeFollowedBySlashEverywhere(t *testing.T) {
+	cfg := Config{Patterns: []string{"$path/$path.$ext"}, CompressExts: []string{"zip"}}
+	if got := Generate("https://t.com/", cfg); len(got) != 0 {
+		t.Errorf("got %v, want nothing (second $path has no / after it)", got)
+	}
+}
+
+func TestNumberedCopies(t *testing.T) {
+	cfg := Default()
+	cfg.Words = []string{"wp-config.php"}
+	cfg.Ranges.Num = [2]int{1, 2}
+	got := Generate("https://t.com/index.php", cfg)
+	for _, want := range []string{"index.php.1", "index.php.2", "wp-config.php.1", "wp-config.php.2"} {
+		if !contains(got, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+}

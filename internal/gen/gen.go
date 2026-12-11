@@ -34,6 +34,7 @@ var (
 		".$domain_name.$ext", ".$file_name.$ext", "$full_path~",
 		"$path/.$file_name.$ext", "$word.$ext", "$path/$word.$ext", "$path/$word",
 		"$file_base.$ext", "$path/$file_base.$ext",
+		"$file_name.$num", "$word.$num",
 	}
 	DefaultDatePatterns = []string{
 		"$domain_name.%y.$ext", "$domain_name.%y-%m-%d.$ext",
@@ -42,6 +43,14 @@ var (
 	}
 	DefaultWords = []string{
 		"web", "fullbackup", "backup", "data", "site", "assets", "logs", "debug", "install",
+	}
+	// CMSWords are extra $word entries for known CMSs: their configuration
+	// and log files, the ones left behind as wp-config.php.bak,
+	// wp-config.php.1 or configuration.php.zip.
+	CMSWords = map[string][]string{
+		"wordpress": {"wp-config", "wp-config.php", "error_log", "error"},
+		"joomla":    {"configuration", "configuration.php", "error_log", "error"},
+		"drupal":    {"settings", "settings.php", "sites/default/settings.php", "error_log", "error"},
 	}
 )
 
@@ -149,6 +158,17 @@ func expand(pattern string, t target, cfg Config) []string {
 		segs = append(segs, segment{lit: pattern[last:]})
 	}
 
+	// A missing $path (a file or page at the web root) is an empty string
+	// when every use of it is followed by "/": "$path/$word" then gives
+	// "backup" at the root instead of nothing. Elsewhere ("$path.$ext") a
+	// missing $path still drops the pattern.
+	pathBeforeSlash := true
+	for i, sg := range segs {
+		if sg.v == "$path" && (i+1 >= len(segs) || segs[i+1].v != "" || !strings.HasPrefix(segs[i+1].lit, "/")) {
+			pathBeforeSlash = false
+		}
+	}
+
 	// Distinct variables, each mapped to its value list.
 	valuesFor := map[string][]string{}
 	pos := map[string]int{}
@@ -161,6 +181,9 @@ func expand(pattern string, t target, cfg Config) []string {
 			continue
 		}
 		vals := variableValues(sg.v, t, cfg)
+		if len(vals) == 0 && sg.v == "$path" && pathBeforeSlash {
+			vals = []string{""}
+		}
 		if len(vals) == 0 {
 			return nil // a component this URL doesn't have
 		}
@@ -189,11 +212,19 @@ func expand(pattern string, t target, cfg Config) []string {
 		}
 		if ok {
 			b.Reset()
+			skipSlash := false // an empty $path takes its "/" with it
 			for _, sg := range segs {
 				if sg.v == "" {
-					b.WriteString(sg.lit)
+					lit := sg.lit
+					if skipSlash {
+						lit = lit[1:]
+					}
+					b.WriteString(lit)
+					skipSlash = false
 				} else {
-					b.WriteString(valuesFor[sg.v][idx[pos[sg.v]]])
+					v := valuesFor[sg.v][idx[pos[sg.v]]]
+					b.WriteString(v)
+					skipSlash = v == "" && sg.v == "$path"
 				}
 			}
 			out = append(out, b.String())

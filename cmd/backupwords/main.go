@@ -16,6 +16,7 @@ import (
 	"hash/maphash"
 	"io"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -23,7 +24,7 @@ import (
 	"github.com/admiralhr99/backupwords/internal/gen"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 // patternsFile is the JSON shape accepted by -p. Pointers tell a missing key
 // (use the defaults) from an explicit empty list (use none).
@@ -40,6 +41,8 @@ func run() int {
 		patFile    string
 		wordFile   string
 		dateMode   bool
+		dateDef    bool
+		cms        string
 		yr, mr, dr string
 		numr       string
 		showVer    bool
@@ -49,10 +52,13 @@ func run() int {
 	flag.StringVar(&patFile, "p", "", "JSON patterns file (patterns + date-formats); defaults are used if omitted")
 	flag.StringVar(&wordFile, "w", "", "Wordlist file for the $word variable")
 	flag.BoolVar(&dateMode, "dm", false, "Also expand date-format patterns")
+	flag.BoolVar(&dateDef, "dd", false, "Use the date-formats from -p or the defaults (BackupKiller's flag; implies -dm)")
+	flag.StringVar(&cms, "cms", "", "Add CMS config/log names to $word: "+strings.Join(cmsNames(), ", ")+" (comma-separated)")
 	flag.StringVar(&yr, "yr", "2022-2026", "Year range for %y (e.g. 2022-2026)")
 	flag.StringVar(&mr, "mr", "1-12", "Month range for %m")
 	flag.StringVar(&dr, "dr", "1-28", "Day range for %d")
 	flag.StringVar(&numr, "num", "1-5", "Range for the $num variable")
+	flag.StringVar(&numr, "nr", "1-5", "Same as -num (BackupKiller's name)")
 	flag.BoolVar(&fullURLs, "u", false, "Print full URLs against each input's origin (for httpx) instead of paths (for ffuf)")
 	flag.BoolVar(&showVer, "version", false, "Print version and exit")
 	flag.Parse()
@@ -63,8 +69,12 @@ func run() int {
 	}
 
 	cfg := gen.Default()
-	cfg.Ranges.DateMode = dateMode
-	var err error
+	cfg.Ranges.DateMode = dateMode || dateDef
+	cmsWords, err := parseCMS(cms)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: -cms: %v\n", err)
+		return 2
+	}
 	if cfg.Ranges.Num, err = parseRange(numr); err != nil {
 		return rangeErr("-num", err)
 	}
@@ -120,6 +130,7 @@ func run() int {
 			cfg.Words = words
 		}
 	}
+	cfg.Words = mergeWords(cfg.Words, cmsWords)
 
 	in, closeFn, err := openInput(listFile)
 	if err != nil {
@@ -204,6 +215,51 @@ func generate(in io.Reader, out *bufio.Writer, cfg gen.Config, fullURLs bool) er
 		return fmt.Errorf("reading input: %w", err)
 	}
 	return nil
+}
+
+func cmsNames() []string {
+	names := make([]string, 0, len(gen.CMSWords))
+	for n := range gen.CMSWords {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// parseCMS turns "wordpress,drupal" into the words of those CMSs.
+func parseCMS(s string) ([]string, error) {
+	var words []string
+	for _, name := range strings.Split(s, ",") {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			continue
+		}
+		w, ok := gen.CMSWords[name]
+		if !ok {
+			return nil, fmt.Errorf("unknown CMS %q (known: %s)", name, strings.Join(cmsNames(), ", "))
+		}
+		words = append(words, w...)
+	}
+	return words, nil
+}
+
+// mergeWords appends extra to words, skipping duplicates.
+func mergeWords(words, extra []string) []string {
+	if len(extra) == 0 {
+		return words
+	}
+	out := append([]string(nil), words...)
+	seen := make(map[string]bool, len(out))
+	for _, w := range out {
+		seen[w] = true
+	}
+	for _, w := range extra {
+		if !seen[w] {
+			seen[w] = true
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 func parseRange(s string) ([2]int, error) {
