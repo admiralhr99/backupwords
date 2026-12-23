@@ -76,3 +76,7 @@ The defaults include numbered copies (`$file_name.$num`, `$word.$num`: `index.ph
 IP targets only fill `$full_domain` (`10.0.0.5.zip`); they have no domain name, TLD or subdomains.
 
 **Size:** the defaults give roughly 800–1,600 candidates per URL. `-dm` adds about 220,000 per URL with the default ranges (four full-date patterns × 1,680 dates × 33 extensions), so on many hosts narrow `-yr`/`-mr`/`-dr` or pass fewer date patterns with `-p`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The default filename patterns and words come from [BackupKiller](https://github.com/Q0120S/BackupKiller), also MIT; its copyright notice is kept in the licence file.
